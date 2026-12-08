@@ -23,7 +23,7 @@ fn engine(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin
 pub fn steps(b: *std.Build, draft_ids: *std.Build.Module) void {
     if (b.graph.host.result.os.tag != .macos) return;
     const ios_lib = b.option([]const u8, "ios-zig-lib", "Zig lib dir with the iOS Io.Threaded fix (tools/ios/zig_lib_ios.sh), for qwen4-app-lib");
-    const ios = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .ios, .os_version_min = .{ .semver = .{ .major = 17, .minor = 0, .patch = 0 } } });
+    const ios = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .ios, .os_version_min = .{ .semver = .{ .major = 26, .minor = 2, .patch = 0 } } });
     const lib = b.addLibrary(.{ .name = "tfqwen4", .linkage = .static, .root_module = engine(b, ios, .fast, draft_ids, "zig/qwen4_app_lib.zig", true) });
     lib.bundle_compiler_rt = true;
     if (ios_lib) |dir| lib.zig_lib_dir = .{ .cwd_relative = dir };

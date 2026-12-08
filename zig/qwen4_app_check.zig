@@ -7,6 +7,9 @@
 //!                                              server's.
 //!   qwen4-app-check MODEL_DIR ask TEXT [N]     one chat turn on TEXT, up to N (default 256) new tokens: the reply,
 //!                                              its ids and the timing (a second prompt for cache diagnostics).
+//!   qwen4-app-check MODEL_DIR complete         tf_qwen4_complete on prompts rendered outside the session: the same
+//!                                              reply as tf_qwen4_chat's on the same render, a tool turn that feeds
+//!                                              only what it adds, and a refused turn that keeps nothing.
 //! TF_QWEN4_CHECK_PRIME=1: tf_qwen4_prime after every open, reset and chat turn (what the next turn starts with is
 //! prefilled ahead of it; the replies and their ids must be those of a run without it).
 const std = @import("std");
@@ -17,6 +20,7 @@ pub fn main(init: std.process.Init) !void {
     if (args.len < 2) return error.Usage;
     const dir: [:0]const u8 = args[1];
     if (args.len > 2 and std.mem.eql(u8, args[2], "chat")) return chat(init, dir, if (args.len > 3) args[3] else null);
+    if (args.len > 2 and std.mem.eql(u8, args[2], "complete")) return complete(init, dir);
     if (args.len > 3 and std.mem.eql(u8, args[2], "ask")) {
         var open_stats: app.Stats = .{};
         const s = app.tf_qwen4_open(dir, 4096, &open_stats) orelse return error.Open;
@@ -112,4 +116,51 @@ fn chat(init: std.process.Init, dir: [:0]const u8, reference: ?[]const u8) !void
         if (diverge) |d| std.debug.print(" at {d}\n", .{d});
     }
     std.debug.print("\nREFERENCE {s}\n", .{if (all) "ALL MATCH" else "MISMATCH"});
+}
+
+fn completeTurn(s: *app.Session, prompt: []const u8, max_new: usize) !app.Stats {
+    var stats: app.Stats = .{};
+    std.debug.print("\n<<< ", .{});
+    const rc = app.tf_qwen4_complete(s, prompt.ptr, prompt.len, max_new, 0, show, null, &stats);
+    std.debug.print("\n[rc={d} error={s} reused={d} prompt_tokens={d} prefill_s={d:.2} generated={d} decode={d:.2} tok/s context={d}]\n", .{ rc, std.mem.sliceTo(&stats.error_name, 0), stats.reused_tokens, stats.prompt_tokens, stats.prefill_seconds, stats.generated, stats.decode_tokens_per_second, stats.context_tokens });
+    return stats;
+}
+
+fn expect(ok: bool, what: []const u8) !void {
+    std.debug.print("{s} {s}\n", .{ if (ok) "OK  " else "FAIL", what });
+    if (!ok) return error.CompleteCheck;
+}
+
+fn complete(init: std.process.Init, dir: [:0]const u8) !void {
+    var open_stats: app.Stats = .{};
+    const s = app.tf_qwen4_open(dir, 4096, &open_stats) orelse return error.Open;
+    defer app.tf_qwen4_close(s);
+    const a = init.arena.allocator();
+    // 1. The chat call's own render, completed after a reset: the same reply ids.
+    try turn(s, "Say hello in five words.", 32);
+    const reply = s.history.pop().?;
+    const first = try a.dupe(u8, (try app.render(s, a)).s);
+    s.history.appendAssumeCapacity(reply);
+    const chat_ids = try a.dupe(u32, s.last_ids.items);
+    if (app.tf_qwen4_reset(s) != 0) return error.Reset;
+    _ = try completeTurn(s, first, 32);
+    try expect(std.mem.eql(u32, chat_ids, s.last_ids.items), "complete on the chat render replies as chat did");
+    // 2. A tool result in its own role: only what it adds is fed, and the stream is what the whole prompt encodes to.
+    var stream: std.ArrayList(u32) = .empty;
+    try stream.appendSlice(a, s.last_prompt.items);
+    try stream.appendSlice(a, s.last_ids.items[0 .. s.last_ids.items.len - 1]);
+    const open = first[std.mem.lastIndexOf(u8, first, "<|im_start|>assistant").?..];
+    const second = try std.mem.concat(a, u8, &.{ s.said.items, "\n<|im_start|>tool\n<tool_response>\n{\"title\":\"Helsinki\",\"text\":\"Helsinki is the capital of Finland.\"}\n</tool_response><|im_end|>\n", open });
+    const st2 = try completeTurn(s, second, 24);
+    try stream.appendSlice(a, s.last_prompt.items);
+    const whole = try s.tok.encode(a, second);
+    try expect(st2.reused_tokens > 0 and st2.reused_tokens + st2.prompt_tokens == whole.len and std.mem.eql(u32, whole, stream.items), "the tool turn feeds only its suffix and the stream equals the whole prompt");
+    // 3. A prompt that does not extend the stream starts over; refused for room, it keeps nothing.
+    const extends = try std.mem.concat(a, u8, &.{ s.said.items, "\n<|im_start|>user\nOne more word?<|im_end|>\n", open });
+    var stats: app.Stats = .{};
+    const rc = app.tf_qwen4_complete(s, first.ptr, first.len, 4096, 0, null, null, &stats);
+    try expect(rc != 0 and std.mem.eql(u8, std.mem.sliceTo(&stats.error_name, 0), "ContextFull"), "a reply that cannot fit is refused (ContextFull)");
+    const st3 = try completeTurn(s, extends, 8);
+    try expect(st3.reused_tokens == 0 and st3.prompt_tokens == (try s.tok.encode(a, extends)).len, "after the refused turn the next prompt starts over");
+    std.debug.print("\nCOMPLETE ALL OK\n", .{});
 }

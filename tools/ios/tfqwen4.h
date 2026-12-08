@@ -12,6 +12,8 @@ typedef struct {
     // chat turns only: tokens prefilled this turn, tokens the stream holds after it, prefill rate
     uint32_t prompt_tokens, context_tokens;
     double prefill_tokens_per_second;
+    // chat and complete turns: tokens the stream already held when the turn started (not prefilled again)
+    uint32_t reused_tokens;
 } TFQwen4Stats;
 // Greedy decode of `max_new` tokens after `prompt`; returns 0 on success, else stats->error_name names the error.
 // Loads the model on every call (the exactness check against the server's greedy reference).
@@ -37,6 +39,13 @@ int tf_qwen4_chat(TFQwen4Session *session, const char *text, size_t text_len, si
 // the user message), so that turn prefills only the user's message. Returns 0 on success, also when there was
 // nothing to prefill (stats->prompt_tokens is then 0). Same thread rule as the other session calls.
 int tf_qwen4_prime(TFQwen4Session *session, TFQwen4Stats *stats);
+// One turn on `prompt`, a conversation the caller rendered with its own chat template, ending in the generation
+// prompt. Control tokens in it are parsed (tool results keep their own role). Only what extends the last turn's prompt
+// and reply (closed by <|im_end|>) is prefilled; any other prompt starts the stream over. The reply streams as
+// tf_qwen4_chat's does. A tf_qwen4_chat conversation is dropped; tf_qwen4_prime does nothing until the next
+// tf_qwen4_chat or tf_qwen4_reset. Returns 0 on success; on failure the next turn re-prefills its whole prompt.
+int tf_qwen4_complete(TFQwen4Session *session, const char *prompt, size_t prompt_len, size_t max_new,
+                      float temperature, TFQwen4Piece piece, void *user, TFQwen4Stats *stats);
 // Forgets the conversation; the model stays loaded. Returns 0 on success.
 int tf_qwen4_reset(TFQwen4Session *session);
 void tf_qwen4_close(TFQwen4Session *session);

@@ -24,6 +24,8 @@ pub const Stats = extern struct {
     prompt_tokens: u32 = 0,
     context_tokens: u32 = 0,
     prefill_tokens_per_second: f64 = 0,
+    // chat and complete turns: tokens the stream already held when the turn started (not prefilled again)
+    reused_tokens: u32 = 0,
 };
 
 const Loader = struct {
@@ -290,7 +292,12 @@ fn clearConversation(s: *Session) void {
     s.open = null;
 }
 
+/// A fresh stream holds nothing, so what a turn may keep is cleared with it: a turn refused for room after the
+/// reset (ContextFull) must not leave the old conversation looking kept.
 fn resetStream(s: *Session) !void {
+    s.said.clearRetainingCapacity();
+    s.pending.clearRetainingCapacity();
+    s.open = null;
     try s.e.release(s.slot);
     s.slot = try s.e.lease();
 }
@@ -515,23 +522,40 @@ fn chatTurn(s: *Session, text: []const u8, max_new: usize, temperature: f32, pie
         try resetStream(s);
         try ids.appendSlice(ta, try encodeFrom(s, ta, rendered, 0));
     }
-    if (s.slot.state.pos + ids.items.len + max_new + 1 > s.context) return error.ContextFull;
+    const content = try reply(s, ta, ids.items, max_new, temperature, piece, user, stats);
+    s.history.append(a, .{ .role = "assistant", .content = content }) catch |err| {
+        a.free(content);
+        return err;
+    };
+    committed = true;
+    try s.said.appendSlice(a, rendered.s);
+    try s.said.appendSlice(a, content);
+    try s.said.appendSlice(a, "<|im_end|>");
+    stats.context_tokens = @intCast(s.slot.state.pos + s.pending.items.len);
+}
+
+/// Prefills `ids` on the stream and streams the reply through `piece`. Returns the reply's text (on `s.a`) and leaves in
+/// `s.pending` the ids the stream still owes it; `s.said` is cleared for the caller to set.
+fn reply(s: *Session, ta: std.mem.Allocator, ids: []const u32, max_new: usize, temperature: f32, piece: ?Piece, user: ?*anyopaque, stats: *Stats) ![]u8 {
+    const a = s.a;
+    if (s.slot.state.pos + ids.len + max_new + 1 > s.context) return error.ContextFull;
     s.last_prompt.clearRetainingCapacity();
-    try s.last_prompt.appendSlice(a, ids.items);
+    try s.last_prompt.appendSlice(a, ids);
     s.last_ids.clearRetainingCapacity();
+    stats.reused_tokens = @intCast(s.slot.state.pos);
     // From here the stream changes: a failure leaves it unusable, so the conversation starts over next turn.
     s.said.clearRetainingCapacity();
     s.pending.clearRetainingCapacity();
-    stats.prompt_tokens = @intCast(ids.items.len);
+    stats.prompt_tokens = @intCast(ids.len);
     const t1 = now();
-    prefill(s, ids.items) catch |err| {
+    prefill(s, ids) catch |err| {
         resetStream(s) catch {};
         return err;
     };
     const vocab = s.e.c.vocab;
     const logits: [*]const u16 = @ptrCast(@alignCast(s.slot.last.contents()));
     stats.prefill_seconds = now() - t1;
-    if (stats.prefill_seconds > 0) stats.prefill_tokens_per_second = @as(f64, @floatFromInt(ids.items.len)) / stats.prefill_seconds;
+    if (stats.prefill_seconds > 0) stats.prefill_tokens_per_second = @as(f64, @floatFromInt(ids.len)) / stats.prefill_seconds;
     const t2 = now();
     var bytes: std.ArrayList(u8) = .empty; // the reply's bytes, of which `sent` went out
     var sent: usize = 0;
@@ -579,14 +603,45 @@ fn chatTurn(s: *Session, text: []const u8, max_new: usize, temperature: f32, pie
     const reply_ids = if (stopped_by_eos) s.last_ids.items[0 .. s.last_ids.items.len - 1] else s.last_ids.items;
     const content = try s.tok.decode(a, reply_ids, false);
     errdefer a.free(content);
-    try s.history.append(a, .{ .role = "assistant", .content = content });
-    committed = true;
     if (!stopped_by_eos and reply_ids.len > 0) try s.pending.append(a, reply_ids[reply_ids.len - 1]);
     try s.pending.append(a, s.im_end);
-    try s.said.appendSlice(a, rendered.s);
+    return content;
+}
+
+/// One turn on a conversation the caller rendered with its own template, generation prompt included. Control tokens
+/// in `prompt` are parsed, so tool results keep their own role. The stream is kept when `prompt` extends what it
+/// holds at an <|im_end|> (the last reply as this session closed it); else it starts over.
+fn completeTurn(s: *Session, prompt: []const u8, max_new: usize, temperature: f32, piece: ?Piece, user: ?*anyopaque, stats: *Stats) !void {
+    const a = s.a;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ta = arena.allocator();
+    const pool = M.objc.Pool.push();
+    defer pool.pop();
+    if (!s.e.healthy()) return error.Qwen4EngineFailed;
+    // The caller owns this conversation: a later tf_qwen4_chat renders its own from the start.
+    for (s.history.items) |m| a.free(m.content);
+    s.history.clearRetainingCapacity();
+    var ids: std.ArrayList(u32) = .empty;
+    if (keepsStream(s.said.items, s.open, prompt)) {
+        try ids.appendSlice(ta, s.pending.items);
+        try ids.appendSlice(ta, try s.tok.encode(ta, prompt[s.said.items.len..]));
+    } else {
+        try resetStream(s);
+        try ids.appendSlice(ta, try s.tok.encode(ta, prompt));
+    }
+    s.open = null;
+    const content = try reply(s, ta, ids.items, max_new, temperature, piece, user, stats);
+    defer a.free(content);
+    try s.said.appendSlice(a, prompt);
     try s.said.appendSlice(a, content);
     try s.said.appendSlice(a, "<|im_end|>");
     stats.context_tokens = @intCast(s.slot.state.pos + s.pending.items.len);
+}
+
+/// A prompt that extends the kept text at a special token tokenizes its suffix as it would within the whole text.
+fn keepsStream(said: []const u8, open: ?usize, prompt: []const u8) bool {
+    return open == null and said.len > 0 and std.mem.endsWith(u8, said, "<|im_end|>") and std.mem.startsWith(u8, prompt, said);
 }
 
 /// Prefills what is known of the conversation before the next user message is: the system message when the
@@ -676,6 +731,17 @@ pub export fn tf_qwen4_open(dir: [*:0]const u8, context: usize, stats: *Stats) ?
 pub export fn tf_qwen4_chat(s: *Session, text: [*]const u8, text_len: usize, max_new: usize, temperature: f32, piece: ?Piece, user: ?*anyopaque, stats: *Stats) c_int {
     stats.* = .{};
     chatTurn(s, text[0..text_len], @max(max_new, 1), temperature, piece, user, stats) catch |err| {
+        setError(stats, err);
+        return 1;
+    };
+    return 0;
+}
+
+/// One turn on `prompt`, a conversation the caller rendered with its own template, ending in the generation prompt;
+/// the reply streams as tf_qwen4_chat's does. Returns 0 on success.
+pub export fn tf_qwen4_complete(s: *Session, prompt: [*]const u8, prompt_len: usize, max_new: usize, temperature: f32, piece: ?Piece, user: ?*anyopaque, stats: *Stats) c_int {
+    stats.* = .{};
+    completeTurn(s, prompt[0..prompt_len], @max(max_new, 1), temperature, piece, user, stats) catch |err| {
         setError(stats, err);
         return 1;
     };
