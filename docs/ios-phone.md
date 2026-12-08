@@ -100,6 +100,7 @@ With routed experts and an expert cache that holds at least one layer's 256 expe
 - **Zig 0.17.0** (matching `.zig-version`)
 - **`xcodegen`** (`brew install xcodegen`) for generating the Xcode project
 - **Checkpoint:** Download [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) (46.9 GB / 43.7 GiB; keep `config.json` and all weight shards together in one folder)
+- **iOS 26.2 or later** on the phone: the library and the test app target it (26.2 is the first iOS on which MLX enables the A19 Pro's neural accelerators; these kernels do not use them yet)
 - **Device & Signing:** An 8 GB iPhone with about 47 GB free storage (tested on iPhone 16 Pro Max) and an Apple Developer provisioning profile granting `com.apple.developer.kernel.increased-memory-limit` (as far as we know, a free Apple ID cannot obtain this entitlement; we have not tried one)
 
 ### Step 1: Build the iOS Static Library (`libtfqwen4.a`)
@@ -214,6 +215,35 @@ When every reply matches the reference token-for-token, `qwen4-app-check` prints
 ```text
 REFERENCE ALL MATCH
 ```
+
+`qwen4-app-check MODEL_DIR complete` checks `tf_qwen4_complete` (next section) against `tf_qwen4_chat`: the same
+reply on the chat template's own render, a tool turn that prefills only its suffix and leaves the stream holding
+the whole prompt's tokens, and a turn refused for room that keeps nothing. It prints `COMPLETE ALL OK`.
+
+---
+
+## Embedding the Engine in Your Own App
+
+`tools/ios/tfqwen4.h` is the whole interface; link `libtfqwen4.a` and `-framework Metal`. Set the
+`TF_QWEN4_*` environment variables (the measured configuration above) with `setenv` before the first call.
+
+| Call | What it does |
+| --- | --- |
+| `tf_qwen4_open(dir, context, stats)` | Loads tokenizer, template and weights; one stream of `context` tokens |
+| `tf_qwen4_chat(s, text, ...)` | One turn of user text, rendered with the model's own template (thinking off) |
+| `tf_qwen4_complete(s, prompt, ...)` | One turn on a prompt your app rendered, ending in the generation prompt |
+| `tf_qwen4_prime(s, stats)` | Prefills what the next `tf_qwen4_chat` turn starts with |
+| `tf_qwen4_reset(s)` / `tf_qwen4_close(s)` | Forget the conversation / free everything |
+
+`tf_qwen4_complete` is for apps with their own prompt, such as an agent with tools. Control tokens in the
+prompt are parsed, so `<|im_start|>tool` and friends keep their roles. The stream is kept when the prompt
+starts with the last prompt and reply, closed by `<|im_end|>`; only the new suffix is prefilled, and
+`stats->reused_tokens` says how much was kept. Any other prompt starts the stream over, which costs a full
+prefill but never mixes conversations. A turn that should have extended the last one but reports
+`reused_tokens == 0` means the app re-rendered the last reply differently from what the model wrote.
+
+A session is not thread-safe: call it from one thread or a serial queue. `tfqwen4.h` has `extern "C"` guards,
+so a Swift bridging header compiled as Objective-C++ links the plain C symbols.
 
 ---
 
