@@ -4,6 +4,9 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
 typedef struct {
     double load_seconds, prefill_seconds, decode_seconds, decode_tokens_per_second;
     uint32_t generated;
@@ -49,3 +52,6 @@ int tf_qwen4_complete(TFQwen4Session *session, const char *prompt, size_t prompt
 // Forgets the conversation; the model stays loaded. Returns 0 on success.
 int tf_qwen4_reset(TFQwen4Session *session);
 void tf_qwen4_close(TFQwen4Session *session);
+#ifdef __cplusplus
+}
+#endif
